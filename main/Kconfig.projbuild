@@ -1,0 +1,43 @@
+menu "ESP32-S3 Router Configuration"
+
+    config ROUTER_USB_VBUS_GPIO
+        int "USB Host 5V VBUS Enable GPIO (-1 if always powered)"
+        default -1
+        range -1 48
+        help
+            Optional GPIO to assert high to power the USB-C OTG 5V VBUS boost rail for the Ethernet dongle.
+
+    config ROUTER_USB_VBUS_ACTIVE_LOW
+        bool "USB VBUS Enable is Active Low"
+        default n
+
+    config ROUTER_NETCAT_PORT
+        int "Default Netcat / Telnet Control Shell Port"
+        default 2323
+        range 1024 65535
+
+    config ROUTER_OTA_DEFAULT_PORT
+        int "Default On-Demand OTA Web Server Port"
+        default 8080
+        range 80 65535
+
+    config ROUTER_NODEMCU_UART_TX_GPIO
+        int "NodeMCU UART TX GPIO"
+        default 17
+        range 0 48
+        help
+            ESP32-S3 UART1 transmit GPIO connected to the NodeMCU RX.
+
+    config ROUTER_NODEMCU_UART_RX_GPIO
+        int "NodeMCU UART RX GPIO"
+        default 18
+        range 0 48
+        help
+            ESP32-S3 UART1 receive GPIO connected to the NodeMCU TX.
+
+    config ROUTER_NODEMCU_UART_BAUDRATE
+        int "NodeMCU UART baud rate"
+        default 9600
+        range 9600 921600
+
+endmenu

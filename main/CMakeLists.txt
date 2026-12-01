@@ -1,0 +1,41 @@
+idf_component_register(
+    SRCS
+        "main.c"
+        "router_config.c"
+        "usb_cdc_ecm_wan.c"
+        "wifi_router_nat.c"
+        "dns_server.c"
+        "mesh_host.c"
+        "ota_web_server.c"
+        "terminal_shell.c"
+        "dns_sinkhole.c"
+        "tailscale_router.c"
+        "nodemcu_bridge.c"
+        "gemini_assistant.c"
+        "task_queue.c"
+       
+    INCLUDE_DIRS
+        "."
+    REQUIRES
+        esp_wifi
+        esp_netif
+        esp_event
+        esp_http_server
+        app_update
+        nvs_flash
+        usb
+        lwip
+        mbedtls
+        driver
+        esp_timer
+        esp_psram
+        esp_eth
+        esp_system
+        esp_rom
+        esp_driver_gpio
+        esp_driver_uart
+        microlink
+        joltwallet__littlefs
+        esp_http_client
+        espressif__cjson
+)
