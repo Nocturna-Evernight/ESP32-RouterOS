@@ -15,26 +15,88 @@
 static const char *TAG = "task_queue";
 
 #define TASK_QUEUE_MAGIC 0x54535131UL
-#define TASK_QUEUE_VERSION 2
+#define TASK_QUEUE_VERSION 3
 #define TASK_QUEUE_TIME_VALID_AFTER ((time_t)1704067200)
+
+typedef struct {
+    uint32_t id;
+    int64_t due_epoch;
+    uint32_t repeat_marker;
+    char script[TASK_QUEUE_SCRIPT_MAX];
+} task_queue_job_v2_t;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t next_id;
+    task_queue_job_v2_t jobs[TASK_QUEUE_MAX_JOBS];
+    uint32_t crc32;
+} task_queue_store_v2_t;
 
 typedef struct {
     uint32_t magic;
     uint32_t version;
     uint32_t next_id;
     task_queue_job_t jobs[TASK_QUEUE_MAX_JOBS];
+    uint64_t total_executions;
     uint32_t crc32;
 } task_queue_store_t;
 
 static task_queue_store_t s_store;
+static task_queue_store_v2_t s_legacy_store;
 static SemaphoreHandle_t s_lock;
 static nvs_handle_t s_nvs;
 static task_queue_executor_t s_executor;
+
+static esp_err_t persist_store(const task_queue_store_t *store);
+static bool store_jobs_valid(const task_queue_store_t *store);
 
 static uint32_t store_crc(const task_queue_store_t *store)
 {
     return esp_rom_crc32_le(0, (const uint8_t *)store,
                             offsetof(task_queue_store_t, crc32));
+}
+
+static uint32_t store_v2_crc(const task_queue_store_v2_t *store)
+{
+    return esp_rom_crc32_le(0, (const uint8_t *)store,
+                            offsetof(task_queue_store_v2_t, crc32));
+}
+
+static esp_err_t migrate_v2_store(const task_queue_store_v2_t *old_store)
+{
+    if (old_store->magic != TASK_QUEUE_MAGIC ||
+        (old_store->version != 1 && old_store->version != 2) ||
+        (old_store->version == 2 && old_store->next_id == 0) ||
+        old_store->crc32 != store_v2_crc(old_store)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    memset(&s_store, 0, sizeof(s_store));
+    s_store.magic = TASK_QUEUE_MAGIC;
+    s_store.version = TASK_QUEUE_VERSION;
+    s_store.next_id = old_store->next_id ? old_store->next_id : 1;
+    for (size_t i = 0; i < TASK_QUEUE_MAX_JOBS; i++) {
+        const task_queue_job_v2_t *old_job = &old_store->jobs[i];
+        if (!old_job->id) continue;
+        if (!old_job->script[0] ||
+            !memchr(old_job->script, '\0', sizeof(old_job->script))) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        task_queue_job_t *job = &s_store.jobs[i];
+        job->id = old_job->id;
+        job->due_epoch = old_job->due_epoch;
+        job->repeat_marker = old_job->repeat_marker;
+        strlcpy(job->script, old_job->script, sizeof(job->script));
+        if (old_store->version == 1 && job->id &&
+            job->repeat_marker != 0 &&
+            job->repeat_marker != TASK_QUEUE_DAILY_MARKER) {
+            memset(job, 0, sizeof(*job));
+        }
+    }
+
+    if (!store_jobs_valid(&s_store)) return ESP_ERR_INVALID_STATE;
+    return persist_store(&s_store);
 }
 
 static bool store_jobs_valid(const task_queue_store_t *store)
@@ -125,8 +187,22 @@ static void task_queue_worker(void *arg)
                     continue;
                 }
 
-                due_job = s_store.jobs[i];
-                have_due_job = true;
+                task_queue_store_t updated = s_store;
+                if (updated.jobs[i].execution_count < UINT32_MAX) {
+                    updated.jobs[i].execution_count++;
+                }
+                if (updated.total_executions < UINT64_MAX) {
+                    updated.total_executions++;
+                }
+                esp_err_t err = persist_store(&updated);
+                if (err == ESP_OK) {
+                    due_job = s_store.jobs[i];
+                    have_due_job = true;
+                } else {
+                    ESP_LOGE(TAG, "Task %lu is due, but saving its execution counter failed: %s",
+                             (unsigned long)s_store.jobs[i].id,
+                             esp_err_to_name(err));
+                }
                 break;
             }
             xSemaphoreGive(s_lock);
@@ -190,34 +266,28 @@ esp_err_t task_queue_init(task_queue_executor_t executor)
         return err;
     }
 
-    size_t stored_size = sizeof(s_store);
-    err = nvs_get_blob(s_nvs, "jobs", &s_store, &stored_size);
+    size_t stored_size = 0;
+    err = nvs_get_blob(s_nvs, "jobs", NULL, &stored_size);
     if (err == ESP_ERR_NVS_NOT_FOUND) {
         memset(&s_store, 0, sizeof(s_store));
         s_store.magic = TASK_QUEUE_MAGIC;
         s_store.version = TASK_QUEUE_VERSION;
         s_store.next_id = 1;
         err = persist_store(&s_store);
-    } else if (err == ESP_OK &&
-               (stored_size != sizeof(s_store) ||
-                s_store.magic != TASK_QUEUE_MAGIC ||
-                s_store.crc32 != store_crc(&s_store))) {
-        err = ESP_ERR_INVALID_STATE;
-    } else if (err == ESP_OK && s_store.version == 1) {
-        for (size_t i = 0; i < TASK_QUEUE_MAX_JOBS; i++) {
-            if (s_store.jobs[i].id &&
-                s_store.jobs[i].repeat_marker != 0 &&
-                s_store.jobs[i].repeat_marker != TASK_QUEUE_DAILY_MARKER) {
-                memset(&s_store.jobs[i], 0, sizeof(s_store.jobs[i]));
-            }
+    } else if (err == ESP_OK && stored_size == sizeof(s_store)) {
+        err = nvs_get_blob(s_nvs, "jobs", &s_store, &stored_size);
+        if (err == ESP_OK &&
+            (s_store.magic != TASK_QUEUE_MAGIC ||
+             s_store.version != TASK_QUEUE_VERSION ||
+             s_store.crc32 != store_crc(&s_store) ||
+             s_store.next_id == 0 ||
+             !store_jobs_valid(&s_store))) {
+            err = ESP_ERR_INVALID_STATE;
         }
-        s_store.version = TASK_QUEUE_VERSION;
-        if (s_store.next_id == 0) s_store.next_id = 1;
-        err = persist_store(&s_store);
-    } else if (err == ESP_OK &&
-               (s_store.version != TASK_QUEUE_VERSION ||
-                s_store.next_id == 0 ||
-                !store_jobs_valid(&s_store))) {
+    } else if (err == ESP_OK && stored_size == sizeof(task_queue_store_v2_t)) {
+        err = nvs_get_blob(s_nvs, "jobs", &s_legacy_store, &stored_size);
+        if (err == ESP_OK) err = migrate_v2_store(&s_legacy_store);
+    } else if (err == ESP_OK) {
         err = ESP_ERR_INVALID_STATE;
     }
 
@@ -327,6 +397,14 @@ size_t task_queue_get_jobs(task_queue_job_t *jobs, size_t capacity)
         if (jobs && count < capacity) jobs[count] = s_store.jobs[i];
         count++;
     }
+    xSemaphoreGive(s_lock);
+    return count;
+}
+
+uint64_t task_queue_get_total_executions(void)
+{
+    if (!s_lock || xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) return 0;
+    uint64_t count = s_store.total_executions;
     xSemaphoreGive(s_lock);
     return count;
 }

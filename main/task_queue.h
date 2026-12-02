@@ -18,6 +18,7 @@ typedef struct {
     uint32_t id;
     int64_t due_epoch;
     uint32_t repeat_marker;
+    uint32_t execution_count;
     char script[TASK_QUEUE_SCRIPT_MAX];
 } task_queue_job_t;
 
@@ -29,4 +30,5 @@ esp_err_t task_queue_add(uint8_t hour, uint8_t minute,
                          uint32_t *job_id);
 esp_err_t task_queue_cancel(uint32_t job_id);
 size_t task_queue_get_jobs(task_queue_job_t *jobs, size_t capacity);
+uint64_t task_queue_get_total_executions(void);
 

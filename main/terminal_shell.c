@@ -656,7 +656,10 @@ static void gemini_build_context(char *context, size_t context_size)
         task_queue_job_t jobs[TASK_QUEUE_MAX_JOBS];
         size_t count = task_queue_get_jobs(jobs, TASK_QUEUE_MAX_JOBS);
         size_t used = strlen(context);
-        int written = snprintf(context + used, context_size - used, " TASKS=");
+        uint64_t total_runs = task_queue_get_total_executions();
+        int written = snprintf(context + used, context_size - used,
+                               " TASKS(total_runs=%llu)=",
+                               (unsigned long long)total_runs);
         if (written < 0 || (size_t)written >= context_size - used) return;
         used += (size_t)written;
 
@@ -672,10 +675,11 @@ static void gemini_build_context(char *context, size_t context_size)
                 strlcpy(repeat_text, "once", sizeof(repeat_text));
             }
             written = snprintf(context + used, context_size - used,
-                               " #%lu due=%lld repeat=%s cmd=%.32s",
+                               " #%lu due=%lld repeat=%s runs=%lu cmd=%.32s",
                                (unsigned long)jobs[i].id,
                                (long long)jobs[i].due_epoch,
                                repeat_text,
+                               (unsigned long)jobs[i].execution_count,
                                jobs[i].script);
             if (written < 0 || (size_t)written >= context_size - used) break;
             used += (size_t)written;
@@ -716,6 +720,7 @@ static void exec_command(shell_io_t *io, char *line)
             "  advertise_wan, wan_napt (auth keys are sensitive; do not put them in scheduled jobs)\n"
             "TASK QUEUE: task list | cancel <id> | add <HH:MM> <once|daily> \"<cmd1; cmd2>\"\n"
             "  once runs at the next Philippine time; daily repeats at that time. Persistent jobs need SNTP.\n"
+            "  task list shows per-task and lifetime execution counts; counts are saved before execution.\n"
             "  Scripts run up to 8 router commands in order (including reboot); shell operators are not supported.\n"
             "ARONA: arona status | key set|clear | model <name> | route auto|s3 | ask <question> | run <request>\n"
             "  Arona asks before executing or scheduling proposed commands. task add is available to Arona.\n"
@@ -744,13 +749,15 @@ static void exec_command(shell_io_t *io, char *line)
         if (argc == 2 && strcmp(argv[1], "list") == 0) {
             task_queue_job_t jobs[TASK_QUEUE_MAX_JOBS];
             size_t count = task_queue_get_jobs(jobs, TASK_QUEUE_MAX_JOBS);
+            shell_printf(io, "Total scheduled-task executions: %llu\n",
+                         (unsigned long long)task_queue_get_total_executions());
             if (count == 0) {
                 shell_printf(io, "No scheduled tasks.\n");
                 return;
             }
 
             time_t now = time(NULL);
-            shell_printf(io, "ID  NEXT RUN (PHT)         REPEAT  COMMANDS\n");
+            shell_printf(io, "ID  NEXT RUN (PHT)         REPEAT  RUNS  COMMANDS\n");
             for (size_t i = 0; i < count; i++) {
                 time_t due = (time_t)jobs[i].due_epoch;
                 struct tm due_tm;
@@ -766,9 +773,11 @@ static void exec_command(shell_io_t *io, char *line)
                 } else {
                     strlcpy(due_text, "invalid time", sizeof(due_text));
                 }
-                shell_printf(io, "%lu  %-20s  %-6s  %s\n",
+                shell_printf(io, "%lu  %-20s  %-6s  %-5lu %s\n",
                              (unsigned long)jobs[i].id, due_text,
-                             repeat_text, jobs[i].script);
+                             repeat_text,
+                             (unsigned long)jobs[i].execution_count,
+                             jobs[i].script);
             }
             return;
         }
@@ -2052,6 +2061,34 @@ done:
     vTaskDelete(NULL);
 }
 
+static bool netcat_client_is_allowed(int client, const struct sockaddr_in *peer,
+                                    const router_config_t *cfg)
+{
+    struct sockaddr_in local;
+    socklen_t local_len = sizeof(local);
+    if (getsockname(client, (struct sockaddr *)&local, &local_len) < 0) {
+        return false;
+    }
+
+    uint32_t peer_ip = ntohl(peer->sin_addr.s_addr);
+    uint32_t local_ip = ntohl(local.sin_addr.s_addr);
+    uint32_t lan_ip = ntohl(cfg->lan_ip_be);
+    uint32_t lan_mask = ntohl(cfg->lan_mask_be);
+    bool peer_on_lan = lan_mask != 0 &&
+                       (peer_ip & lan_mask) == (lan_ip & lan_mask);
+    bool peer_on_tailnet = (peer_ip & 0xFFC00000UL) == 0x64400000UL;
+    bool addressed_to_lan = local_ip == lan_ip;
+
+    tailscale_status_t tailscale;
+    tailscale_router_get_status(&tailscale);
+    bool addressed_to_tailnet =
+        tailscale.connected && tailscale.vpn_ip_host != 0 &&
+        local_ip == tailscale.vpn_ip_host;
+
+    return (addressed_to_lan && (peer_on_lan || peer_on_tailnet)) ||
+           (addressed_to_tailnet && peer_on_tailnet);
+}
+
 static void netcat_server_task(void *arg)
 {
     (void)arg;
@@ -2074,25 +2111,28 @@ static void netcat_server_task(void *arg)
         struct sockaddr_in addr = {
             .sin_family = AF_INET,
             .sin_port = htons(cfg->netcat_port),
-            .sin_addr.s_addr = cfg->lan_ip_be, /* Bind strictly to LAN SoftAP IP */
+            .sin_addr.s_addr = htonl(INADDR_ANY),
         };
-        if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(srv, 4) < 0) {
-            /* Fallback bind ANY if LAN netif not yet up */
-            addr.sin_addr.s_addr = htonl(INADDR_ANY);
-            if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(srv, 4) < 0) {
-                close(srv);
-                vTaskDelay(pdMS_TO_TICKS(2000));
-                continue;
-            }
+        if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) < 0 ||
+            listen(srv, 4) < 0) {
+            close(srv);
+            vTaskDelay(pdMS_TO_TICKS(2000));
+            continue;
         }
 
-        ESP_LOGI(TAG, "Netcat/Telnet Control Shell listening on port %u (LAN-only)", cfg->netcat_port);
+        ESP_LOGI(TAG, "Netcat/Telnet Control Shell listening on port %u (LAN and Tailscale)",
+                 cfg->netcat_port);
 
         while (1) {
             struct sockaddr_in cli;
             socklen_t clen = sizeof(cli);
             int client = accept(srv, (struct sockaddr *)&cli, &clen);
             if (client < 0) break;
+            cfg = router_config_active();
+            if (!netcat_client_is_allowed(client, &cli, cfg)) {
+                close(client);
+                continue;
+            }
             xTaskCreatePinnedToCore(netcat_client_task, "nc_sess", 16384,
                                     (void *)(intptr_t)client, 4, NULL, 1);
         }

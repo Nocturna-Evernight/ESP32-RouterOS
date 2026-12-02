@@ -43,6 +43,17 @@ nc 192.168.4.1 2323
 # password: esp32s3wrt
 ```
 
+The same authenticated terminal is available over the Tailscale network. Use
+the VPN IPv4 address shown by `tailscale status`:
+
+```bash
+nc <tailscale-ip> 2323
+```
+
+If the advertised SoftAP subnet route is approved, clients can instead connect
+to the router's LAN address while connected to the tailnet. The listener accepts
+LAN or Tailscale source addresses only; terminal login is still required.
+
 ## Arona Router Assistant
 
 The authenticated terminal can use a Gemini API key from Google AI Studio to analyze
@@ -85,6 +96,10 @@ Jobs are stored in NVS and survive reboot. The router must have synchronized its
 clock through SNTP before adding or running tasks; tasks that become due while the
 router is offline run once time synchronization is available. Daily jobs skip
 missed days and remain anchored to the selected clock time.
+`task list` shows each active task's persisted run count and the total number of
+scheduled executions, including completed one-shot tasks. Counts are saved before
+each execution starts. Existing tasks are retained when upgrading, but their new
+per-task counts start at zero.
 If power is lost while a command sequence is running, that due job may run again
 after reboot; scripts should therefore use repeat-safe operations where possible.
 
