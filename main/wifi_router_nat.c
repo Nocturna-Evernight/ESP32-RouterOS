@@ -260,7 +260,9 @@ static void attach_ap_netif_hook(void)
 static void wifi_ap_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     (void)arg;
-    if (base == WIFI_EVENT && id == WIFI_EVENT_AP_STACONNECTED) {
+    if (base == WIFI_EVENT && id == WIFI_EVENT_AP_START) {
+        attach_ap_netif_hook();
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_AP_STACONNECTED) {
         wifi_event_ap_staconnected_t *ev = (wifi_event_ap_staconnected_t *)data;
         char mac_s[18];
         format_mac_str(ev->mac, mac_s);
