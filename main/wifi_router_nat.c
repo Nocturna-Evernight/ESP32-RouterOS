@@ -385,6 +385,13 @@ esp_err_t wifi_router_nat_apply_config(void)
     };
     ESP_ERROR_CHECK(esp_netif_set_ip_info(s_ap_netif, &ip_info));
 
+    esp_err_t hostname_err = esp_netif_set_hostname(s_ap_netif, cfg->hostname);
+    if (hostname_err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to configure LAN network hostname: %s",
+                 esp_err_to_name(hostname_err));
+        return hostname_err;
+    }
+    
     /* Configure DHCP Offer DNS Option 6 */
     uint8_t dhcps_offer_dns = 0x02; /* OFFER_DNS */
     esp_netif_dhcps_option(s_ap_netif, ESP_NETIF_OP_SET, ESP_NETIF_DOMAIN_NAME_SERVER,
