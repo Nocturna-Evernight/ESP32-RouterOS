@@ -186,7 +186,6 @@ static void on_ping_timeout(esp_ping_handle_t hdl, void *args)
     esp_ping_get_profile(hdl, ESP_PING_PROF_SEQNO, &seqno, sizeof(seqno));
     shell_printf(p->io, "Request timeout for icmp_seq %u\n", seqno);
 }
-
 static void on_ping_end(esp_ping_handle_t hdl, void *args)
 {
     ping_ctx_t *p = (ping_ctx_t *)args;
@@ -199,27 +198,57 @@ static void on_ping_end(esp_ping_handle_t hdl, void *args)
     xSemaphoreGive(p->done_sem);
 }
 
-/* ---------- CIDR Parser (e.g. 192.168.4.0/24 or any) ---------- */
 static bool parse_cidr_or_any(const char *str, uint32_t *out_ip_be, uint32_t *out_mask_be)
 {
+    if (!str || !out_ip_be || !out_mask_be) return false;
     if (strcasecmp(str, "any") == 0 || strcmp(str, "0.0.0.0/0") == 0) {
         *out_ip_be = 0;
         *out_mask_be = 0;
         return true;
     }
     char tmp[32];
-    strlcpy(tmp, str, sizeof(tmp));
+    size_t len = strlen(str);
+    if (len == 0 || len >= sizeof(tmp)) return false;
+    memcpy(tmp, str, len + 1);
     char *slash = strchr(tmp, '/');
     int prefix = 32;
     if (slash) {
         *slash = '\0';
-        prefix = atoi(slash + 1);
-        if (prefix < 0 || prefix > 32) return false;
+        const char *p = slash + 1;
+        if (!*p) return false;
+        for (const char *digit = p; *digit; digit++) {
+            if (!isdigit((unsigned char)*digit)) return false;
+        }
+        char *end = NULL;
+        unsigned long parsed_prefix = strtoul(p, &end, 10);
+        if (*end || parsed_prefix > 32) return false;
+        prefix = (int)parsed_prefix;
     }
-    if (!parse_ipv4_be(tmp, out_ip_be)) return false;
+    uint32_t ip_be;
+    if (!parse_ipv4_be(tmp, &ip_be)) return false;
     uint32_t mask_host = (prefix == 0) ? 0 : (0xFFFFFFFFUL << (32 - prefix));
     *out_mask_be = htonl(mask_host);
+    *out_ip_be = ip_be & *out_mask_be;
     return true;
+}
+
+static void format_fw_cidr(uint32_t ip_be, uint32_t mask_be, char out[20])
+{
+    if (mask_be == 0) {
+        strlcpy(out, "any", 20);
+        return;
+    }
+
+    uint32_t mask_host = ntohl(mask_be);
+    unsigned int prefix = 0;
+    while (mask_host & 0x80000000U) {
+        prefix++;
+        mask_host <<= 1;
+    }
+
+    char ip[16];
+    format_ipv4_be(ip_be, ip);
+    snprintf(out, 20, "%s/%u", ip, prefix);
 }
 
 static int tokenize_args(char *line, char *argv[], int max_args)
@@ -711,7 +740,7 @@ static void exec_command(shell_io_t *io, char *line)
             "TRAFFIC: data list | meter <0|1> | enable <0|1> | limit <mac> <MiB>\n"
             "  data clear <mac> | exempt <mac> <0|1> (usage counters reset when a client reconnects)\n"
             "ACCESS: acl mode <disabled|allow|deny> | add|del <mac> | list | flush\n"
-            "  fw rule list|reset|del <index> | fw rule add <action> <proto> <src> <dst> <port> [kbps] [note]\n"
+            "  fw rule list|reset|del <index> | fw rule add <action> <proto> <src IPv4/CIDR> <dst IPv4/CIDR> <port> [kbps] [note]\n"
             "  fw portmap list|del <index> | fw portmap add <tcp|udp> <ext> <ip> <int> [label]\n"
             "SERVICES: mesh config <key> <value> | prepare | start | stop | status | topology\n"
             "  ota server start [port] [timeout_s] | stop | status (HTTP is unencrypted; trusted LAN only)\n"
@@ -1522,14 +1551,14 @@ static void exec_command(shell_io_t *io, char *line)
                     if (!r->active) continue;
                     fw_rule_stats_t st = {0};
                     wifi_router_get_fw_stats(i, &st);
-                    char sip[16], dip[16];
-                    format_ipv4_be(r->src_ip_be, sip);
-                    format_ipv4_be(r->dst_ip_be, dip);
+                    char sip[20], dip[20];
+                    format_fw_cidr(r->src_ip_be, r->src_mask_be, sip);
+                    format_fw_cidr(r->dst_ip_be, r->dst_mask_be, dip);
                     const char *act = r->action == FW_ACTION_DROP ? "DROP" :
                                       (r->action == FW_ACTION_REJECT ? "REJECT" : "ACCEPT");
                     const char *pr = r->proto == 6 ? "TCP" : (r->proto == 17 ? "UDP" : (r->proto == 1 ? "ICMP" : "ANY"));
                     shell_printf(io, "  [%d] %s %s src=%s dst=%s port=%u..%u rate=%lukbps hits=%llu (%llu B) %s\n",
-                                 i, act, pr, r->src_ip_be ? sip : "any", r->dst_ip_be ? dip : "any",
+                                 i, act, pr, sip, dip,
                                  r->dst_port_min, r->dst_port_max, (unsigned long)r->rate_limit_kbps,
                                  (unsigned long long)st.packets, (unsigned long long)st.bytes, r->comment);
                 }

@@ -173,11 +173,11 @@ static err_t router_ap_netif_input_hook(struct pbuf *p, struct netif *inp)
                     if (!rule->active) continue;
 
                     if (rule->proto != 0 && rule->proto != proto) continue;
-                    if (rule->src_ip_be != 0 &&
+                    if (rule->src_mask_be != 0 &&
                         (src_ip_be & rule->src_mask_be) != (rule->src_ip_be & rule->src_mask_be)) {
                         continue;
                     }
-                    if (rule->dst_ip_be != 0 &&
+                    if (rule->dst_mask_be != 0 &&
                         (dst_ip_be & rule->dst_mask_be) != (rule->dst_ip_be & rule->dst_mask_be)) {
                         continue;
                     }

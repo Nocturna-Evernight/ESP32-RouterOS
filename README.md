@@ -254,8 +254,11 @@ sta list
    acl add aa:bb:cc:dd:ee:ff laptop
    acl mode allow
    fw rule add drop tcp any any 23 0 block_telnet
+   fw rule add drop tcp 192.168.4.0/24 any 23 0 block_subnet_telnet
    fw portmap add tcp 8080 192.168.4.10 80 web_srv
    ```
+   Firewall source and destination selectors accept IPv4 CIDR notation (for example
+   `192.168.4.0/24`); omit the prefix for a single host or use `any` for all addresses.
    Add permitted clients before enabling allow mode. If the command is run from Wi-Fi, the active administrator station is added automatically to prevent a lockout.
 3. **Strictly Terminal-Controlled OTA Web Server**:
    ```text
